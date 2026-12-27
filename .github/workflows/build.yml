@@ -19,17 +19,24 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      # Reuse the same debug signing key on every build (kept in GitHub's private build cache,
-      # never committed), so each new APK installs over the previous one and keeps the app's data.
-      - name: Restore debug signing key
+      # One signing key for every build, kept in GitHub's private build cache and never committed,
+      # so each new APK installs over the previous one and keeps the app's data.
+      - name: Restore signing key
+        id: keycache
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: android-debug-keystore-v1
+          path: ~/ff-keys/debug.keystore
+          key: facefinder-debug-keystore-v1
+      - name: Create signing key on the first build
+        if: steps.keycache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ff-keys
+          keytool -genkeypair -keystore ~/ff-keys/debug.keystore -storepass android -alias androiddebugkey \
+            -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Face Finder Debug,O=Sooraj,C=IN"
       - name: Build debug APK and run unit tests
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
+          ./gradlew --no-daemon --stacktrace -PffKeystore=$HOME/ff-keys/debug.keystore testDebugUnitTest assembleDebug
       - name: Publish APK to the facefinder-apk branch
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}

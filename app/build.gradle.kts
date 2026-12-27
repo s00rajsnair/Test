@@ -20,6 +20,19 @@ android {
         }
     }
 
+    // CI passes -PffKeystore so every build is signed with the same key and updates install in place.
+    // Local Android Studio builds fall back to the normal debug key.
+    signingConfigs {
+        getByName("debug") {
+            (project.findProperty("ffKeystore") as String?)?.let { path ->
+                storeFile = file(path)
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
