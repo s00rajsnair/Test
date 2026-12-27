@@ -2,7 +2,11 @@ name: Build APK
 
 on:
   push:
+    branches: [facefinder-build]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -19,9 +23,16 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: FaceFinder-apk
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
+      - name: Publish APK to the facefinder-apk branch
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir out
+          cp app/build/outputs/apk/debug/app-debug.apk out/Face-Finder.apk
+          cd out
+          git init -q -b facefinder-apk
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add Face-Finder.apk
+          git commit -qm "Face Finder APK from ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" facefinder-apk
