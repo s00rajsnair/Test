@@ -113,7 +113,15 @@ class ScanService : Service() {
 
             val all = gallery + hidden
             index.retainOnly(all.mapTo(HashSet()) { it.key })
-            val todo = all.filter { index.needs(it.key, it.modified) }
+            // Full scan for new or changed photos; a quick fingerprint-only pass for photos indexed
+            // before duplicate detection existed.
+            val todo = ArrayList<Work>()
+            for (item in all) {
+                when {
+                    index.needs(item.key, item.modified) -> todo += Work(item, full = true)
+                    index.needsHash(item.key, item.modified) -> todo += Work(item, full = false)
+                }
+            }
             val already = all.size - todo.size
             ScanState.progress.value = ScanProgress(
                 phase = Phase.SCANNING,
@@ -128,23 +136,24 @@ class ScanService : Service() {
 
             if (todo.isNotEmpty()) {
                 val thorough = prefs.thorough
-                val queue = Channel<PhotoItem>(capacity = 32)
+                val queue = Channel<Work>(capacity = 32)
                 coroutineScope {
                     launch {
-                        for (item in todo) queue.send(item)
+                        for (w in todo) queue.send(w)
                         queue.close()
                     }
                     repeat(WORKERS) {
                         launch {
                             FaceEngine(app, thorough, threads = 2).use { engine ->
-                                for (item in queue) {
-                                    val rec = analyze(engine, item)
+                                for (w in queue) {
+                                    val item = w.item
+                                    val rec = if (w.full) analyze(engine, item) else fingerprintOnly(item)
                                     index.put(rec)
                                     ScanState.progress.update {
                                         it.copy(
                                             done = it.done + 1,
                                             failed = it.failed + (if (rec.failed) 1 else 0),
-                                            faces = it.faces + rec.faces.size,
+                                            faces = it.faces + (if (w.full) rec.faces.size else 0),
                                             current = item.path.substringAfterLast('/'),
                                         )
                                     }
@@ -171,18 +180,48 @@ class ScanService : Service() {
         }
     }
 
+    private class Work(val item: PhotoItem, val full: Boolean)
+
+    private class Scanned(val faces: List<FaceRec>, val dhash: Long, val aspect: Float)
+
     private suspend fun analyze(engine: FaceEngine, item: PhotoItem): PhotoRec {
-        val faces = withTimeoutOrNull(ITEM_TIMEOUT_MS) {
+        val r = withTimeoutOrNull(ITEM_TIMEOUT_MS) {
             try {
                 val bmp = decodeKey(contentResolver, item.key, MAX_SIDE)
-                engine.detect(bmp).map { FaceRec(it.box, it.embedding) }
+                val (dhash, aspect) = try {
+                    fingerprint(bmp)
+                } catch (e: Exception) {
+                    0L to 0f
+                }
+                Scanned(engine.detect(bmp).map { FaceRec(it.box, it.embedding) }, dhash, aspect)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 null // unreadable, corrupt or too large: mark failed, keep going
             }
         }
-        return PhotoRec(item.key, item.modified, item.hidden, item.path, faces == null, faces ?: emptyList())
+        return PhotoRec(
+            item.key, item.modified, item.hidden, item.path, r == null, r?.faces ?: emptyList(),
+            size = item.size, dhash = r?.dhash ?: 0L, aspect = r?.aspect ?: 0f, hashed = true,
+        )
+    }
+
+    /** Adds the duplicate fingerprint to a photo that already has its faces indexed. */
+    private suspend fun fingerprintOnly(item: PhotoItem): PhotoRec {
+        val prev = app.index.get(item.key)
+        val fp = withTimeoutOrNull(ITEM_TIMEOUT_MS) {
+            try {
+                fingerprint(decodeKey(contentResolver, item.key, 256))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                null
+            }
+        }
+        return PhotoRec(
+            item.key, item.modified, item.hidden, item.path, prev?.failed ?: false, prev?.faces ?: emptyList(),
+            size = item.size, dhash = fp?.first ?: 0L, aspect = fp?.second ?: 0f, hashed = true,
+        )
     }
 
     // ---------------- notification ----------------

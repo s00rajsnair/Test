@@ -8,7 +8,6 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.activity.result.IntentSenderRequest
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -19,12 +18,15 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -32,49 +34,63 @@ import kotlin.math.roundToInt
 data class Busy(val label: String, val done: Int, val total: Int, val cancellable: Boolean)
 
 /** A photo with several faces: the user taps the one that is the person. */
-class FacePick(val faces: List<DetectedFace>)
+class FacePick(val profileId: String, val faces: List<DetectedFace>)
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as FaceFinderApp
     private val prefs = app.prefs
     private val index = app.index
-    private val refStore = RefStore(File(app.filesDir, "refs"))
+    private val store = ProfileStore(File(app.filesDir, "people"))
     private var engine: FaceEngine? = null
     private val engineLock = Mutex()
 
-    // setup and permissions
+    // ---------------- setup and permissions ----------------
     var perms by mutableStateOf(readPerms(app)); private set
     var resumeTick by mutableIntStateOf(0); private set
     var setupDone by mutableStateOf(prefs.setupDone); private set
     var backgroundVisited by mutableStateOf(prefs.backgroundSettingsVisited); private set
 
-    // navigation: 0 person, 1 scan, 2 results
+    /** Bottom tabs: 0 People, 1 Duplicates, 2 Scan. */
     var tab by mutableIntStateOf(0)
 
-    // person (input)
-    val refs = mutableStateListOf<RefFace>()
+    // ---------------- people ----------------
+    var profiles by mutableStateOf<List<Profile>>(emptyList()); private set
+    var openProfileId by mutableStateOf<String?>(null); private set
+
+    /** Every photo scoring above the floor for each profile, best first, without "not them" photos. */
+    var matchesByProfile by mutableStateOf<Map<String, List<Match>>>(emptyMap()); private set
+    var resultFilter by mutableIntStateOf(0) // 0 all, 1 gallery, 2 hidden
+    val selected = mutableStateListOf<String>()
     var facePick by mutableStateOf<FacePick?>(null); private set
     private val pickQueue = ArrayDeque<FacePick>()
 
-    // scan settings and library numbers
+    val openProfile: Profile? get() = profiles.firstOrNull { it.id == openProfileId }
+
+    // ---------------- duplicates ----------------
+    var dupMode by mutableIntStateOf(0); private set // 0 exact, 1 similar
+    var similarDist by mutableIntStateOf(5); private set
+    var dupGroups by mutableStateOf<List<DupGroup>>(emptyList()); private set
+    var dupRunning by mutableStateOf(false); private set
+    var dupSearched by mutableStateOf(false); private set
+    var dupProgressDone by mutableIntStateOf(0); private set
+    var dupProgressTotal by mutableIntStateOf(0); private set
+    val dupSelected = mutableStateListOf<String>()
+    private val shaCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private var dupJob: Job? = null
+
+    // ---------------- scan / library ----------------
     var includeHidden by mutableStateOf(prefs.includeHidden); private set
     var thorough by mutableStateOf(prefs.thorough); private set
     var indexed by mutableIntStateOf(0); private set
     var facesIndexed by mutableIntStateOf(0); private set
     var hiddenIndexed by mutableIntStateOf(0); private set
+    var missingFingerprints by mutableIntStateOf(0); private set
     var galleryCount by mutableIntStateOf(0); private set
     var newPhotos by mutableIntStateOf(0); private set
     var indexReady by mutableStateOf(false); private set
     val progress = ScanState.progress
 
-    // results (output)
-    var threshold by mutableFloatStateOf(prefs.threshold); private set
-    var filter by mutableIntStateOf(0) // 0 all, 1 gallery, 2 hidden
-    var matches by mutableStateOf<List<Match>>(emptyList()); private set
-    private val excluded = prefs.excluded.toMutableSet()
-    val selected = mutableStateListOf<String>()
-
-    // feedback
+    // ---------------- feedback ----------------
     var busy by mutableStateOf<Busy?>(null); private set
     var message by mutableStateOf<String?>(null); private set
     var deleteRequest by mutableStateOf<IntentSenderRequest?>(null); private set
@@ -85,14 +101,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            val loadedRefs = withContext(Dispatchers.IO) {
+            val loaded = withContext(Dispatchers.IO) {
                 index.ensureLoaded()
-                refStore.load()
+                if (store.exists()) store.load() else store.migrateFromV1(File(app.filesDir, "refs"), prefs)
             }
-            refs.addAll(loadedRefs)
+            profiles = loaded
             indexReady = true
             refreshCounts()
-            recompute()
+            recomputeAll()
             refreshLibrary()
             if (prefs.scanWanted && !progress.value.running && perms.photos != PhotoAccess.NONE) startScan()
         }
@@ -107,7 +123,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (indexReady && (phaseChanged || now - last > 3000)) {
                     last = now
                     refreshCounts()
-                    recompute()
+                    recomputeAll()
                     if (phaseChanged && !p.running) refreshLibrary()
                 }
             }
@@ -128,7 +144,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.setupDone = true
         setupDone = true
         perms = readPerms(app)
-        // Start building the index right away, so it is ready by the time the person is added.
         if (index.size == 0 && !progress.value.running) startScan()
     }
 
@@ -145,22 +160,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         indexed = index.size
         var f = 0
         var h = 0
+        var miss = 0
         for (r in index.all()) {
             f += r.faces.size
             if (r.hidden) h++
+            if (!r.hashed && !r.failed) miss++
         }
         facesIndexed = f
         hiddenIndexed = h
+        missingFingerprints = miss
     }
 
-    /** Counts gallery photos and how many are not indexed yet (cheap, no hidden-folder walk). */
     private fun refreshLibrary() {
         if (perms.photos == PhotoAccess.NONE) return
         viewModelScope.launch {
             val (total, fresh) = withContext(Dispatchers.IO) {
                 try {
                     val g = queryGallery(app.contentResolver)
-                    g.size to g.count { index.needs(it.key, it.modified) }
+                    g.size to g.count { index.needs(it.key, it.modified) || index.needsHash(it.key, it.modified) }
                 } catch (e: Exception) {
                     0 to 0
                 }
@@ -177,9 +194,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             message = "Allow photo access first."
             return
         }
-        val i = Intent(app, ScanService::class.java).setAction(ScanService.ACTION_START)
         try {
-            ContextCompat.startForegroundService(app, i)
+            ContextCompat.startForegroundService(app, Intent(app, ScanService::class.java).setAction(ScanService.ACTION_START))
         } catch (e: Exception) {
             message = "Could not start the scan: ${e.message}"
         }
@@ -198,8 +214,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { index.clear() }
             refreshCounts()
-            matches = emptyList()
+            matchesByProfile = emptyMap()
+            dupGroups = emptyList()
             selected.clear()
+            dupSelected.clear()
             startScan()
         }
     }
@@ -214,18 +232,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.thorough = v
     }
 
-    // ---------------- person ----------------
+    // ---------------- profiles ----------------
+
+    private fun saveProfiles(list: List<Profile>) {
+        profiles = list
+        viewModelScope.launch(Dispatchers.IO) { store.save(list) }
+    }
+
+    private fun updateProfile(id: String, change: (Profile) -> Profile) {
+        saveProfiles(profiles.map { if (it.id == id) change(it) else it })
+    }
+
+    fun createProfile(name: String): String {
+        val p = Profile(
+            id = UUID.randomUUID().toString(),
+            name = name.trim().ifBlank { "Person ${profiles.size + 1}" },
+            refs = emptyList(),
+            threshold = Matcher.DEFAULT_THRESHOLD,
+            excluded = emptySet(),
+            created = System.currentTimeMillis(),
+        )
+        saveProfiles(profiles + p)
+        openProfile(p.id)
+        return p.id
+    }
+
+    fun renameProfile(id: String, name: String) {
+        if (name.isBlank()) return
+        updateProfile(id) { it.copy(name = name.trim()) }
+    }
+
+    fun deleteProfile(id: String) {
+        val p = profiles.firstOrNull { it.id == id } ?: return
+        if (openProfileId == id) closeProfile()
+        saveProfiles(profiles.filter { it.id != id })
+        matchesByProfile = matchesByProfile - id
+        viewModelScope.launch(Dispatchers.IO) { p.refs.forEach { it.file.delete() } }
+    }
+
+    fun openProfile(id: String) {
+        openProfileId = id
+        resultFilter = 0
+        selected.clear()
+    }
+
+    fun closeProfile() {
+        openProfileId = null
+        selected.clear()
+    }
+
+    fun matchCount(p: Profile): Int = matchesByProfile[p.id]?.count { it.score >= p.threshold } ?: 0
+
+    /** In memory while dragging; [commitThreshold] saves it when the slider is released. */
+    fun updateThreshold(id: String, v: Float) {
+        profiles = profiles.map { if (it.id == id) it.copy(threshold = v) else it }
+    }
+
+    fun commitThreshold() {
+        saveProfiles(profiles)
+    }
+
+    fun visibleMatches(p: Profile): List<Match> = (matchesByProfile[p.id] ?: emptyList()).filter {
+        it.score >= p.threshold && when (resultFilter) {
+            1 -> !it.hidden
+            2 -> it.hidden
+            else -> true
+        }
+    }
+
+    // ---------------- reference faces ----------------
 
     private suspend fun engine(): FaceEngine = engineLock.withLock {
         engine ?: withContext(Dispatchers.IO) { FaceEngine(app, thorough = true, threads = 4) }.also { engine = it }
     }
 
-    fun addReferencePhotos(uris: List<Uri>) {
+    fun addReferencePhotos(profileId: String, uris: List<Uri>) {
         if (uris.isEmpty()) return
         runBusy("Finding faces", uris.size, cancellable = false) { report ->
             val eng = engine()
             var noFace = 0
-            uris.forEachIndexed { i, uri ->
+            for ((i, uri) in uris.withIndex()) {
                 val found = try {
                     eng.detect(decodeUri(app.contentResolver, uri, 2048), withCrops = true)
                 } catch (e: CancellationException) {
@@ -235,8 +321,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 when {
                     found.isEmpty() -> noFace++
-                    found.size == 1 -> addRef(found[0].crop!!, found[0].embedding)
-                    else -> withContext(Dispatchers.Main) { pickQueue.addLast(FacePick(found)) }
+                    found.size == 1 -> addRef(profileId, found[0].crop!!, found[0].embedding)
+                    else -> withContext(Dispatchers.Main) { pickQueue.addLast(FacePick(profileId, found)) }
                 }
                 report(i + 1)
             }
@@ -252,55 +338,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pickFace(face: DetectedFace) {
+        val pick = facePick ?: return
         facePick = null
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { addRef(face.crop!!, face.embedding) }
+            addRef(pick.profileId, face.crop!!, face.embedding)
             showNextPick()
         }
     }
 
     fun skipFacePick() = showNextPick()
 
-    /** Saves a reference face. Safe to call from any dispatcher. */
-    private suspend fun addRef(crop: Bitmap, emb: FloatArray) {
+    private suspend fun addRef(profileId: String, crop: Bitmap, emb: FloatArray) {
         val id = UUID.randomUUID().toString()
-        val file = refStore.fileFor(id)
+        val file = store.fileFor(id)
         withContext(Dispatchers.IO) { file.outputStream().use { crop.compress(Bitmap.CompressFormat.JPEG, 92, it) } }
         withContext(Dispatchers.Main) {
-            refs.add(RefFace(id, file, emb))
-            saveRefsAndRescore()
+            updateProfile(profileId) { it.copy(refs = it.refs + RefFace(id, file, emb)) }
+            recompute(profileId)
         }
     }
 
-    fun removeRef(ref: RefFace) {
-        refs.remove(ref)
+    fun removeRef(profileId: String, ref: RefFace) {
+        updateProfile(profileId) { p -> p.copy(refs = p.refs.filter { it.id != ref.id }) }
         viewModelScope.launch(Dispatchers.IO) { ref.file.delete() }
-        saveRefsAndRescore()
+        recompute(profileId)
     }
 
-    fun clearPerson() {
-        val old = refs.toList()
-        refs.clear()
-        excluded.clear()
-        prefs.excluded = emptySet()
-        selected.clear()
-        viewModelScope.launch(Dispatchers.IO) { old.forEach { it.file.delete() } }
-        saveRefsAndRescore()
-    }
-
-    private fun saveRefsAndRescore() {
-        val snapshot = refs.toList()
-        viewModelScope.launch(Dispatchers.IO) { refStore.save(snapshot) }
-        recompute()
-    }
-
-    /** Uses a confirmed match as another reference photo, which helps find more photos of the same person. */
-    fun addMatchAsReference(m: Match) {
+    fun addMatchAsReference(profileId: String, m: Match) {
         runBusy("Adding reference", 1, cancellable = false) { report ->
             val rec = index.get(m.key) ?: return@runBusy
             val face = rec.faces.getOrNull(m.face) ?: return@runBusy
             val bmp = decodeKey(app.contentResolver, m.key, 2048)
-            addRef(cropBox(bmp, face.box), face.emb)
+            addRef(profileId, cropBox(bmp, face.box), face.emb)
             report(1)
             withContext(Dispatchers.Main) { message = "Added as a reference photo." }
         }
@@ -322,33 +391,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return Bitmap.createScaledBitmap(crop, 256, (256f * h / w).roundToInt().coerceAtLeast(1), true)
     }
 
-    // ---------------- results ----------------
-
-    fun updateThreshold(v: Float) {
-        threshold = v
-        prefs.threshold = v
+    /** "Not them": hides these photos from this person's results. */
+    fun exclude(profileId: String, keys: Collection<String>) {
+        val set = keys.toSet()
+        updateProfile(profileId) { it.copy(excluded = it.excluded + set) }
+        matchesByProfile = matchesByProfile.mapValues { (id, list) -> if (id == profileId) list.filter { it.key !in set } else list }
+        selected.removeAll { it in set }
     }
 
-    fun visibleMatches(): List<Match> = matches.filter {
-        it.score >= threshold && when (filter) {
-            1 -> !it.hidden
-            2 -> it.hidden
-            else -> true
-        }
+    fun resetExcluded(profileId: String) {
+        updateProfile(profileId) { it.copy(excluded = emptySet()) }
+        recompute(profileId)
     }
 
-    private fun recompute() {
-        val r = refs.map { it.emb }
-        val ex = excluded.toSet()
+    // ---------------- scoring ----------------
+
+    private fun scoreProfile(p: Profile): List<Match> =
+        Matcher.score(p.refs.map { it.emb }, index.all()).filter { it.key !in p.excluded }
+
+    private fun recomputeAll() {
+        val snapshot = profiles
         recomputeJob?.cancel()
         recomputeJob = viewModelScope.launch {
-            val list = withContext(Dispatchers.Default) {
-                Matcher.score(r, index.all()).filter { it.key !in ex }
+            val result = withContext(Dispatchers.Default) {
+                val out = HashMap<String, List<Match>>()
+                for (p in snapshot) {
+                    currentCoroutineContext().ensureActive()
+                    out[p.id] = scoreProfile(p)
+                }
+                out
             }
-            matches = list
-            val keys = list.mapTo(HashSet()) { it.key }
-            selected.retainAll(keys)
+            matchesByProfile = result
+            pruneSelection()
         }
+    }
+
+    private fun recompute(profileId: String) {
+        val p = profiles.firstOrNull { it.id == profileId } ?: return
+        viewModelScope.launch {
+            val list = withContext(Dispatchers.Default) { scoreProfile(p) }
+            matchesByProfile = matchesByProfile + (profileId to list)
+            pruneSelection()
+        }
+    }
+
+    private fun pruneSelection() {
+        val id = openProfileId ?: return
+        val keys = matchesByProfile[id]?.mapTo(HashSet()) { it.key } ?: return
+        selected.retainAll(keys)
     }
 
     fun toggle(key: String) {
@@ -362,19 +452,96 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearSelection() = selected.clear()
 
-    /** "Not this person": hides these photos from the results until the person is cleared. */
-    fun exclude(keys: Collection<String>) {
-        val set = keys.toSet()
-        excluded.addAll(set)
-        prefs.excluded = excluded.toSet()
-        matches = matches.filter { it.key !in set }
-        selected.removeAll { it in set }
+    // ---------------- duplicates ----------------
+
+    fun setDuplicateMode(mode: Int) {
+        if (mode == dupMode) return
+        dupJob?.cancel()
+        dupMode = mode
+        dupGroups = emptyList()
+        dupSelected.clear()
+        dupSearched = false
     }
 
-    private fun targets(keys: Collection<String>): List<Target> {
-        val set = keys.toSet()
-        return matches.filter { it.key in set }.map { Target(it.key, it.path) }
+    fun setSimilarity(dist: Int) {
+        similarDist = dist
+        if (dupSearched && dupMode == 1) findDuplicates()
     }
+
+    fun findDuplicates() {
+        dupJob?.cancel()
+        dupJob = viewModelScope.launch {
+            dupRunning = true
+            dupProgressDone = 0
+            dupProgressTotal = 0
+            try {
+                val items = withContext(Dispatchers.Default) {
+                    index.all().filter { !it.failed }.map {
+                        DupItem(it.key, it.path, it.size, it.dhash, it.aspect, it.hidden, it.modified)
+                    }
+                }
+                val groups = if (dupMode == 0) {
+                    val cands = Dupes.sameSizeCandidates(items)
+                    dupProgressTotal = cands.size
+                    val hashes = HashMap<String, String?>()
+                    withContext(Dispatchers.IO) {
+                        for ((i, c) in cands.withIndex()) {
+                            currentCoroutineContext().ensureActive()
+                            hashes[c.key] = cachedHash(c)
+                            if (i % 20 == 0) withContext(Dispatchers.Main) { dupProgressDone = i }
+                        }
+                    }
+                    dupProgressDone = cands.size
+                    withContext(Dispatchers.Default) { Dupes.exactGroups(cands) { hashes[it.key] } }
+                } else {
+                    val d = similarDist
+                    withContext(Dispatchers.Default) { Dupes.similarGroups(items, d) }
+                }
+                dupGroups = groups
+                val keys = groups.flatMapTo(HashSet()) { g -> g.items.map { it.key } }
+                dupSelected.retainAll(keys)
+                dupSearched = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "Duplicate search failed: ${e.message}"
+            } finally {
+                dupRunning = false
+            }
+        }
+    }
+
+    private fun cachedHash(item: DupItem): String? {
+        val cached = shaCache[item.key]
+        if (cached != null && cached.first == item.modified) return cached.second
+        val sha = contentHash(app.contentResolver, item.key) ?: return null
+        shaCache[item.key] = item.modified to sha
+        return sha
+    }
+
+    fun toggleDup(key: String) {
+        if (key in dupSelected) dupSelected.remove(key) else dupSelected.add(key)
+    }
+
+    /** Selects every copy except the suggested keeper in every group. */
+    fun selectAllExtras() {
+        dupSelected.clear()
+        dupSelected.addAll(dupGroups.flatMap { g -> g.extras.map { it.key } })
+    }
+
+    /** Keeps [key] and selects the rest of its group. */
+    fun keepOnly(group: DupGroup, key: String) {
+        val keys = group.items.map { it.key }.toSet()
+        dupSelected.removeAll { it in keys }
+        dupSelected.addAll(keys.filter { it != key })
+    }
+
+    fun clearDupSelection() = dupSelected.clear()
+
+    // ---------------- actions (shared by results and duplicates) ----------------
+
+    private fun targets(keys: Collection<String>): List<Target> =
+        keys.distinct().mapNotNull { k -> index.get(k)?.let { Target(k, it.path) } }
 
     fun delete(keys: Collection<String>) {
         val list = targets(keys)
@@ -383,7 +550,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = Actions.delete(app, list, report)
             index.remove(res.deleted)
             withContext(Dispatchers.Main) {
-                removeFromResults(res.deleted)
+                onDeleted(res.deleted)
                 if (res.needSystemConfirm.isNotEmpty()) {
                     res.needSystemConfirm.chunked(SYSTEM_DELETE_BATCH).forEach { systemDeleteQueue.addLast(it) }
                     nextSystemDelete()
@@ -395,16 +562,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun removeFromResults(keys: Collection<String>) {
+    /** Removes deleted photos from every profile's results, the duplicate groups and the selections. */
+    private fun onDeleted(keys: Collection<String>) {
         if (keys.isEmpty()) return
         val set = keys.toSet()
-        matches = matches.filter { it.key !in set }
+        matchesByProfile = matchesByProfile.mapValues { (_, list) -> list.filter { it.key !in set } }
+        dupGroups = dupGroups.mapNotNull { g ->
+            val left = g.items.filter { it.key !in set }
+            when {
+                left.size < 2 -> null
+                left.size == g.items.size -> g
+                else -> DupGroup(g.id, left, if (g.keep.key in set) Dupes.keeper(left) else g.keep)
+            }
+        }
         selected.removeAll { it in set }
+        dupSelected.removeAll { it in set }
         refreshCounts()
     }
 
     private fun nextSystemDelete() {
-        val batch = systemDeleteQueue.removeFirstOrNull() ?: run {
+        val batch = systemDeleteQueue.removeFirstOrNull()
+        if (batch == null) {
             systemDeleteInFlight = emptyList()
             return
         }
@@ -428,7 +606,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val done = systemDeleteInFlight
         viewModelScope.launch(Dispatchers.IO) { index.remove(done) }
-        removeFromResults(done)
+        onDeleted(done)
         if (systemDeleteQueue.isEmpty()) message = "Deleted."
         nextSystemDelete()
     }
@@ -453,9 +631,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun shareIntent(keys: Collection<String>): Intent? {
         val list = targets(keys)
-        if (list.size > Actions.MAX_SHARE) {
-            message = "Sharing the first ${Actions.MAX_SHARE}. Use Export for more."
-        }
+        if (list.size > Actions.MAX_SHARE) message = "Sharing the first ${Actions.MAX_SHARE}. Use Export for more."
         return Actions.shareIntent(app, list)
     }
 

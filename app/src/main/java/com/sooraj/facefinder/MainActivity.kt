@@ -4,7 +4,6 @@ import android.app.Activity
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -25,9 +24,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -108,50 +107,51 @@ fun MainScreen(vm: MainViewModel) {
         snackbar.showSnackbar(m)
         vm.clearMessage()
     }
-    BackHandler(enabled = vm.tab == 2 && vm.selected.isNotEmpty()) { vm.clearSelection() }
 
-    val resultCount = if (vm.refs.isEmpty()) 0 else vm.matches.count { it.score >= vm.threshold }
+    val dupCount = vm.dupGroups.size
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             Column {
-                if (vm.tab == 2 && vm.selected.isNotEmpty()) SelectionBar(vm)
+                val open = vm.openProfile
+                if (vm.tab == 0 && open != null && vm.selected.isNotEmpty()) ResultActionsBar(vm, open)
+                if (vm.tab == 1 && vm.dupSelected.isNotEmpty()) DuplicateActionsBar(vm)
                 NavigationBar {
                     NavigationBarItem(
                         selected = vm.tab == 0,
-                        onClick = { vm.tab = 0 },
+                        onClick = { if (vm.tab == 0) vm.closeProfile() else vm.tab = 0 },
                         icon = { Icon(Icons.Filled.Face, null) },
-                        label = { Text("1 Person") },
+                        label = { Text("People") },
                     )
                     NavigationBarItem(
                         selected = vm.tab == 1,
                         onClick = { vm.tab = 1 },
                         icon = {
-                            BadgedBox(badge = { if (progress.running) Badge { Text("${progress.percent}%") } }) {
-                                Icon(Icons.Filled.Refresh, null)
+                            BadgedBox(badge = { if (dupCount > 0) Badge { Text(if (dupCount > 999) "999+" else "$dupCount") } }) {
+                                Icon(Icons.Filled.Search, null)
                             }
                         },
-                        label = { Text("2 Scan") },
+                        label = { Text("Duplicates") },
                     )
                     NavigationBarItem(
                         selected = vm.tab == 2,
                         onClick = { vm.tab = 2 },
                         icon = {
-                            BadgedBox(badge = { if (resultCount > 0) Badge { Text(if (resultCount > 999) "999+" else "$resultCount") } }) {
-                                Icon(Icons.AutoMirrored.Filled.List, null)
+                            BadgedBox(badge = { if (progress.running) Badge { Text("${progress.percent}%") } }) {
+                                Icon(Icons.Filled.Refresh, null)
                             }
                         },
-                        label = { Text("3 Results") },
+                        label = { Text("Scan") },
                     )
                 }
             }
         },
     ) { pad ->
         when (vm.tab) {
-            0 -> PersonScreen(vm, pad)
-            1 -> ScanScreen(vm, pad)
-            else -> ResultsScreen(vm, pad)
+            0 -> PeopleTab(vm, pad)
+            1 -> DuplicatesScreen(vm, pad)
+            else -> ScanScreen(vm, pad)
         }
     }
 }

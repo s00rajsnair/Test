@@ -18,7 +18,7 @@ import kotlin.math.roundToInt
  * A photo to scan. Gallery photos have key "m:<MediaStore id>". Photos that the gallery cannot see
  * (inside .nomedia or dot-folders) have key "f:<absolute path>" and hidden = true.
  */
-class PhotoItem(val key: String, val path: String, val modified: Long, val hidden: Boolean)
+class PhotoItem(val key: String, val path: String, val modified: Long, val hidden: Boolean, val size: Long)
 
 const val MEDIA_PREFIX = "m:"
 const val FILE_PREFIX = "f:"
@@ -42,6 +42,7 @@ fun queryGallery(cr: ContentResolver): List<PhotoItem> {
         MediaStore.Images.Media._ID,
         MediaStore.Images.Media.DATE_MODIFIED,
         MediaStore.Images.Media.DATA,
+        MediaStore.Images.Media.SIZE,
     )
     cr.query(
         MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, null, null,
@@ -50,9 +51,10 @@ fun queryGallery(cr: ContentResolver): List<PhotoItem> {
         val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
         val modCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
         val dataCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATA)
+        val sizeCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
         while (c.moveToNext()) {
             val id = c.getLong(idCol)
-            out += PhotoItem(MEDIA_PREFIX + id, c.getString(dataCol) ?: "", c.getLong(modCol), false)
+            out += PhotoItem(MEDIA_PREFIX + id, c.getString(dataCol) ?: "", c.getLong(modCol), false, c.getLong(sizeCol))
         }
     }
     return out
@@ -100,7 +102,7 @@ fun walkHiddenImages(known: Set<String>, cancelled: () -> Boolean, onFolder: (St
                 if (name.startsWith(".trashed-") || name.startsWith(".pending-")) continue
                 if (f.path in known) continue
                 if (f.length() < MIN_HIDDEN_BYTES) continue
-                out += PhotoItem(FILE_PREFIX + f.path, f.path, f.lastModified() / 1000, true)
+                out += PhotoItem(FILE_PREFIX + f.path, f.path, f.lastModified() / 1000, true, f.length())
             }
         }
     }
@@ -141,4 +143,53 @@ fun mimeFor(name: String): String = when (name.substringAfterLast('.', "").lower
     "gif" -> "image/gif"
     "bmp" -> "image/bmp"
     else -> "image/jpeg"
+}
+
+/**
+ * Duplicate fingerprint of a decoded photo: (dHash, width / height). Shrinks by halves first so the
+ * 9x8 thumbnail is a true average of the picture, not a few sampled pixels.
+ */
+fun fingerprint(bmp: Bitmap): Pair<Long, Float> {
+    var b = bmp
+    while (b.width > 64 || b.height > 64) {
+        val next = Bitmap.createScaledBitmap(b, max(9, b.width / 2), max(8, b.height / 2), true)
+        if (b !== bmp && next !== b) b.recycle()
+        b = next
+    }
+    val small = Bitmap.createScaledBitmap(b, 9, 8, true)
+    val px = IntArray(72)
+    small.getPixels(px, 0, 9, 0, 0, 9, 8)
+    if (small !== bmp && small !== b) small.recycle()
+    if (b !== bmp) b.recycle()
+    val gray = IntArray(72) {
+        val p = px[it]
+        (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+    }
+    return Dupes.dHash(gray) to bmp.width.toFloat() / bmp.height.toFloat()
+}
+
+/** SHA-1 of a photo's bytes, for exact-duplicate checks. Null if it can't be read. */
+fun contentHash(cr: ContentResolver, key: String): String? {
+    return try {
+        val md = java.security.MessageDigest.getInstance("SHA-1")
+        val input = openPhoto(cr, key) ?: return null
+        input.use { inp ->
+            val buf = ByteArray(1 shl 16)
+            while (true) {
+                val n = inp.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    } catch (e: Exception) {
+        null
+    }
+}
+
+fun formatBytes(b: Long): String = when {
+    b >= 1L shl 30 -> String.format("%.1f GB", b / (1L shl 30).toDouble())
+    b >= 1L shl 20 -> String.format("%.1f MB", b / (1L shl 20).toDouble())
+    b >= 1L shl 10 -> "${b / 1024} KB"
+    else -> "$b B"
 }

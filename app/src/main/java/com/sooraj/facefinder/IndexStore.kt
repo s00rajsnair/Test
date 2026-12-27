@@ -27,7 +27,17 @@ class PhotoRec(
     val path: String,
     val failed: Boolean,
     val faces: List<FaceRec>,
-)
+    /** File size in bytes (0 = unknown). */
+    val size: Long = 0L,
+    /** 64-bit perceptual hash (dHash) for duplicate detection. Valid only when [aspect] > 0. */
+    val dhash: Long = 0L,
+    /** Width / height of the image; 0 when no fingerprint could be made. */
+    val aspect: Float = 0f,
+    /** True once a duplicate fingerprint was attempted for this version of the file. */
+    val hashed: Boolean = false,
+) {
+    val hasFingerprint: Boolean get() = hashed && aspect > 0f
+}
 
 /**
  * The face index: every scanned photo and the faces in it, kept in memory and in one append-only file.
@@ -54,6 +64,10 @@ class IndexStore(private val file: File, private val dim: Int = EMB_DIM) {
 
     /** True if this photo has never been scanned or has changed since. */
     fun needs(key: String, modified: Long): Boolean = map[key]?.let { it.modified != modified } ?: true
+
+    /** True if the photo is indexed but has no duplicate fingerprint yet (e.g. scanned by version 1). */
+    fun needsHash(key: String, modified: Long): Boolean =
+        map[key]?.let { it.modified == modified && !it.failed && !it.hashed } ?: false
 
     @Synchronized
     fun ensureLoaded() {
@@ -91,6 +105,10 @@ class IndexStore(private val file: File, private val dim: Int = EMB_DIM) {
     fun compactIfNeeded(force: Boolean = false) {
         ensureLoaded()
         if (!force && garbage < maxOf(200, map.size / 3)) return
+        rewrite()
+    }
+
+    private fun rewrite() {
         closeOut()
         val tmp = File(file.path + ".tmp")
         DataOutputStream(BufferedOutputStream(FileOutputStream(tmp), 1 shl 16)).use { o ->
@@ -134,9 +152,12 @@ class IndexStore(private val file: File, private val dim: Int = EMB_DIM) {
         }
         var good = 0L
         var compatible = true
+        var version = VERSION
         try {
             DataInputStream(BufferedInputStream(FileInputStream(file), 1 shl 16)).use { inp ->
-                if (inp.readInt() != MAGIC || inp.readInt() != VERSION || inp.readInt() != dim) {
+                val magic = inp.readInt()
+                version = inp.readInt()
+                if (magic != MAGIC || version !in 1..VERSION || inp.readInt() != dim) {
                     compatible = false
                     return@use
                 }
@@ -154,7 +175,7 @@ class IndexStore(private val file: File, private val dim: Int = EMB_DIM) {
                     crc.reset()
                     crc.update(buf)
                     if (crc.value != sum) break
-                    if (!apply(buf)) break
+                    if (!apply(buf, version)) break
                     good += FRAME_OVERHEAD + len
                 }
             }
@@ -169,9 +190,13 @@ class IndexStore(private val file: File, private val dim: Int = EMB_DIM) {
         if (good < file.length()) {
             RandomAccessFile(file, "rw").use { it.setLength(good) }
         }
+        if (version < VERSION) {
+            // Older file format: rewrite it in the current format before appending anything.
+            if (map.isEmpty()) file.delete() else rewrite()
+        }
     }
 
-    private fun apply(buf: ByteArray): Boolean = try {
+    private fun apply(buf: ByteArray, version: Int): Boolean = try {
         val bb = ByteBuffer.wrap(buf)
         when (bb.get().toInt()) {
             T_PHOTO -> {
@@ -179,6 +204,14 @@ class IndexStore(private val file: File, private val dim: Int = EMB_DIM) {
                 val modified = bb.long
                 val flags = bb.get().toInt()
                 val path = readString(bb)
+                var size = 0L
+                var dhash = 0L
+                var aspect = 0f
+                if (version >= 2) {
+                    size = bb.long
+                    dhash = bb.long
+                    aspect = bb.float
+                }
                 val n = bb.short.toInt()
                 val faces = ArrayList<FaceRec>(n)
                 repeat(n) {
@@ -188,7 +221,10 @@ class IndexStore(private val file: File, private val dim: Int = EMB_DIM) {
                     bb.position(bb.position() + 4 * dim)
                     faces += FaceRec(box, emb)
                 }
-                val rec = PhotoRec(key, modified, flags and 1 != 0, path, flags and 2 != 0, faces)
+                val rec = PhotoRec(
+                    key, modified, flags and 1 != 0, path, flags and 2 != 0, faces,
+                    size, dhash, aspect, flags and 4 != 0,
+                )
                 if (map.put(key, rec) != null) garbage++
                 true
             }
@@ -206,12 +242,13 @@ class IndexStore(private val file: File, private val dim: Int = EMB_DIM) {
         val k = r.key.toByteArray(Charsets.UTF_8)
         val p = r.path.toByteArray(Charsets.UTF_8)
         val faces = r.faces.take(Short.MAX_VALUE.toInt())
-        val bb = ByteBuffer.allocate(1 + 4 + k.size + 8 + 1 + 4 + p.size + 2 + faces.size * (4 + dim) * 4)
+        val bb = ByteBuffer.allocate(1 + 4 + k.size + 8 + 1 + 4 + p.size + 8 + 8 + 4 + 2 + faces.size * (4 + dim) * 4)
         bb.put(T_PHOTO.toByte())
         bb.putInt(k.size).put(k)
         bb.putLong(r.modified)
-        bb.put(((if (r.hidden) 1 else 0) or (if (r.failed) 2 else 0)).toByte())
+        bb.put(((if (r.hidden) 1 else 0) or (if (r.failed) 2 else 0) or (if (r.hashed) 4 else 0)).toByte())
         bb.putInt(p.size).put(p)
+        bb.putLong(r.size).putLong(r.dhash).putFloat(r.aspect)
         bb.putShort(faces.size.toShort())
         for (f in faces) {
             require(f.box.size == 4 && f.emb.size == dim) { "bad face record" }
@@ -281,7 +318,7 @@ class IndexStore(private val file: File, private val dim: Int = EMB_DIM) {
 
     companion object {
         private const val MAGIC = 0x46464958 // "FFIX"
-        private const val VERSION = 1
+        private const val VERSION = 2
         private const val HEADER_BYTES = 12
         private const val FRAME_OVERHEAD = 12
         private const val MAX_RECORD_BYTES = 8 * 1024 * 1024

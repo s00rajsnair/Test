@@ -73,40 +73,116 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putStringSet("excluded", v).apply()
 }
 
-/** A reference face of the person being searched for: a saved crop for display and its embedding. */
+/** A reference face: a saved crop for display and its embedding. */
 class RefFace(val id: String, val file: File, val emb: FloatArray)
 
-class RefStore(private val dir: File) {
-    private val json = File(dir, "refs.json")
+/** One person to search for. Immutable: change it with copy(). */
+data class Profile(
+    val id: String,
+    val name: String,
+    val refs: List<RefFace>,
+    val threshold: Float,
+    val excluded: Set<String>,
+    val created: Long,
+)
+
+/** All profiles in one JSON file (written atomically), face crops as JPEGs next to it. */
+class ProfileStore(private val dir: File) {
+    private val json = File(dir, "people.json")
 
     init {
         dir.mkdirs()
     }
 
-    fun fileFor(id: String) = File(dir, "$id.jpg")
+    fun exists() = json.exists()
 
-    fun load(): List<RefFace> = try {
+    fun fileFor(refId: String) = File(dir, "$refId.jpg")
+
+    fun load(): List<Profile> = try {
         if (!json.exists()) emptyList()
         else {
             val arr = JSONArray(json.readText())
-            (0 until arr.length()).mapNotNull { i ->
+            (0 until arr.length()).map { i ->
                 val o = arr.getJSONObject(i)
-                val e = o.getJSONArray("emb")
-                if (e.length() != EMB_DIM) null
-                else RefFace(o.getString("id"), fileFor(o.getString("id")), FloatArray(EMB_DIM) { e.getDouble(it).toFloat() })
+                val refsArr = o.optJSONArray("refs") ?: JSONArray()
+                val refs = (0 until refsArr.length()).mapNotNull { j ->
+                    val r = refsArr.getJSONObject(j)
+                    val e = r.getJSONArray("emb")
+                    if (e.length() != EMB_DIM) null
+                    else RefFace(r.getString("id"), fileFor(r.getString("id")), FloatArray(EMB_DIM) { e.getDouble(it).toFloat() })
+                }
+                val exArr = o.optJSONArray("excluded") ?: JSONArray()
+                Profile(
+                    id = o.getString("id"),
+                    name = o.optString("name", "Person"),
+                    refs = refs,
+                    threshold = o.optDouble("threshold", Matcher.DEFAULT_THRESHOLD.toDouble()).toFloat(),
+                    excluded = (0 until exArr.length()).map { exArr.getString(it) }.toSet(),
+                    created = o.optLong("created", 0L),
+                )
             }
         }
     } catch (e: Exception) {
         emptyList()
     }
 
-    fun save(refs: List<RefFace>) {
+    @Synchronized
+    fun save(profiles: List<Profile>) {
         val arr = JSONArray()
-        for (r in refs) {
-            arr.put(JSONObject().put("id", r.id).put("emb", JSONArray().apply { r.emb.forEach { put(it.toDouble()) } }))
+        for (p in profiles) {
+            arr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name)
+                    .put("threshold", p.threshold.toDouble())
+                    .put("created", p.created)
+                    .put("excluded", JSONArray().apply { p.excluded.forEach { put(it) } })
+                    .put("refs", JSONArray().apply {
+                        p.refs.forEach { r ->
+                            put(JSONObject().put("id", r.id).put("emb", JSONArray().apply { r.emb.forEach { put(it.toDouble()) } }))
+                        }
+                    })
+            )
         }
-        val tmp = File(dir, "refs.json.tmp")
+        val tmp = File(dir, "people.json.tmp")
         tmp.writeText(arr.toString())
-        tmp.renameTo(json)
+        if (!tmp.renameTo(json)) {
+            json.delete()
+            tmp.renameTo(json)
+        }
+    }
+
+    /** Version 1 had a single person: turn it into the first profile. */
+    fun migrateFromV1(oldDir: File, prefs: Prefs): List<Profile> {
+        val oldJson = File(oldDir, "refs.json")
+        if (!oldJson.exists()) return emptyList()
+        val refs = try {
+            val arr = JSONArray(oldJson.readText())
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.getJSONObject(i)
+                val e = o.getJSONArray("emb")
+                val id = o.getString("id")
+                if (e.length() != EMB_DIM) null
+                else {
+                    val old = File(oldDir, "$id.jpg")
+                    val dest = fileFor(id)
+                    if (old.exists() && !dest.exists()) old.copyTo(dest)
+                    RefFace(id, dest, FloatArray(EMB_DIM) { e.getDouble(it).toFloat() })
+                }
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
+        if (refs.isEmpty()) return emptyList()
+        val p = Profile(
+            id = java.util.UUID.randomUUID().toString(),
+            name = "Person 1",
+            refs = refs,
+            threshold = prefs.threshold,
+            excluded = prefs.excluded,
+            created = System.currentTimeMillis(),
+        )
+        save(listOf(p))
+        return listOf(p)
     }
 }
